@@ -80,6 +80,11 @@ PROPENSITY_EXPERIMENT_NAME = "retail_propensity_model"
 CHAMPION_ALIAS = "champion"
 CHALLENGER_ALIAS = "challenger"
 
+# Batch scoring (Phase 6): one row per (customer_id, as_of_date) with the champion model's
+# propensity score, its decile and the customer's segment. Each run replaces only its own
+# snapshot (replaceWhere), so re-runs are idempotent and older snapshots stay for monitoring.
+GOLD_CUSTOMER_SCORES = fq("gold", "customer_scores")
+
 
 # Benchmarks (Phase 2) -----------------------------------------------------------------
 # A separate scratch schema keeps experiment tables out of the production layers: every

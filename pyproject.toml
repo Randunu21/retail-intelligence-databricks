@@ -29,6 +29,8 @@ ignore = ["E501"]  # long lines are handled by the formatter
 # globals, and imports come after the sys.path bootstrap cell.
 # W292: the Databricks Git folder strips the final newline whenever it saves a notebook.
 "notebooks/**/*.py" = ["F821", "E402", "I001", "W292"]
+# Job entry points (Phase 6) are Databricks notebooks too.
+"jobs/**/*.py" = ["F821", "E402", "I001", "W292"]
 "tests/**/*.py" = ["B011"]
 # Lakeflow pipeline sources: `spark` is injected, imports follow the sys.path bootstrap.
 "pipelines/**/*.py" = ["F821", "E402", "I001"]
