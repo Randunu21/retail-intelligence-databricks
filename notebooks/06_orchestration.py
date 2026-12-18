@@ -14,7 +14,7 @@
 # MAGIC |---|---|---|
 # MAGIC | 1 | **Free Edition probe**: identity, service principals API, serving endpoints, the existing pipeline's settings (needed to put it in the bundle) | 6.1 |
 # MAGIC | 2 | **Batch scoring**: champion model → `retail.gold.customer_scores`, checks, idempotent re-run | 6.2 |
-# MAGIC | 3 | Job entry points (later step) | 6.3 |
+# MAGIC | 3 | **Job tasks by hand**: dq_log → features → segments → scoring → health, in DAG order, proving the refresh reproduces Phases 1–5 | 6.3 |
 # MAGIC
 # MAGIC The job itself runs thin notebooks in `jobs/`; all logic is in `src/` (unit-tested). This
 # MAGIC notebook runs the same functions step by step and explains the decisions.
@@ -67,10 +67,17 @@ from common.tables import (
     CHAMPION_ALIAS,
     GOLD_CUSTOMER_SCORES,
     GOLD_CUSTOMER_SEGMENTS,
+    ML_CUSTOMER_FEATURES,
     ML_PROPENSITY_MODEL,
+    PIPELINE_EVENT_LOG,
+    SILVER_DQ_LOG,
     SILVER_RETURNS,
     SILVER_SALES,
 )
+
+# Final customer segmentation model (Phase 3, recorded in PROGRESS_LOG.md). The job gets it
+# as a bundle variable; here it's a constant.
+SEGMENT_MODEL_RUN_ID = "cde7c22478fc4656a76f6d458e7137e3"
 
 mlflow.set_registry_uri("databricks-uc")
 USER = spark.sql("SELECT current_user() AS u").first()["u"]
@@ -292,3 +299,141 @@ print("idempotent: OK")
 # MAGIC
 # MAGIC The summary from the first run (above), the decile and segment tables, and the
 # MAGIC idempotency line. They go into `PROGRESS_LOG.md` (no numbers are typed by hand).
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 3. The job's tasks, by hand (6.3)
+# MAGIC
+# MAGIC The job (6.5) runs one thin notebook per task from `jobs/`; each only reads its parameters
+# MAGIC and calls a function in `src/orchestration/tasks.py`. Here the same functions run in DAG
+# MAGIC order, so a failure shows up now instead of in the first scheduled run.
+# MAGIC
+# MAGIC ```
+# MAGIC medallion_pipeline ─┬─> dq_log
+# MAGIC                     └─> customer_features ─> customer_segments ─> batch_score ─> monitoring
+# MAGIC ```
+# MAGIC
+# MAGIC | Task | Function | Writes | Checked before / after writing |
+# MAGIC |---|---|---|---|
+# MAGIC | dq_log | `refresh_dq_log` | `silver.dq_log` (CREATE OR REPLACE) | not empty |
+# MAGIC | customer_features | `refresh_customer_features` | `ml.customer_features` (snapshot) | `reconcile_features`: count, duplicates, monetary vs Silver, intervals |
+# MAGIC | customer_segments | `refresh_customer_segments` | `gold.customer_segments` (snapshot) | names still fit the centres, every customer segmented once |
+# MAGIC | batch_score | `run_batch_scoring` | `gold.customer_scores` (snapshot) | section 2 |
+# MAGIC | monitoring | `snapshot_health` | nothing yet (Phase 7) | same row count in all three tables |
+# MAGIC
+# MAGIC **One date per run (interview point).** Only `customer_features` resolves `as_of`; it
+# MAGIC publishes it as a **task value** and the later tasks receive
+# MAGIC `{{tasks.customer_features.values.as_of_date}}`. If every task worked out "today" by itself,
+# MAGIC a run crossing midnight (or new data landing mid-run) could mix dates across tables.
+# MAGIC
+# MAGIC **Segments are re-scored, not re-clustered (interview point).** Refitting KMeans every run
+# MAGIC would renumber and reshape the segments (and isn't bit-reproducible here, Phase 3), so
+# MAGIC campaigns couldn't track a customer's segment over time. The job applies the recorded
+# MAGIC model; re-clustering is a deliberate, reviewed decision, triggered by monitoring (Phase 7)
+# MAGIC when `name_segments` fails or segment migration gets large.
+# MAGIC
+# MAGIC **The proof below:** on this static dataset, the refresh must reproduce the Phase 3
+# MAGIC features and segments exactly (only `computed_at` / `scored_at` change).
+
+# COMMAND ----------
+
+from orchestration.tasks import (
+    refresh_customer_features,
+    refresh_customer_segments,
+    refresh_dq_log,
+    snapshot_health,
+)
+
+
+def snapshot_rows(table, as_of, drop):
+    """Rows of one snapshot without the write-time column (read now, not cached)."""
+    return spark.table(table).where(F.col("as_of_date") == F.lit(as_of)).drop(*drop).collect()
+
+
+features_before = snapshot_rows(ML_CUSTOMER_FEATURES, AS_OF, ["computed_at"])
+segments_before = snapshot_rows(GOLD_CUSTOMER_SEGMENTS, AS_OF, ["scored_at"])
+print("before:", len(features_before), "feature rows,", len(segments_before), "segment rows")
+
+# COMMAND ----------
+
+dq_summary = refresh_dq_log(spark, event_log_table=PIPELINE_EVENT_LOG, dq_table=SILVER_DQ_LOG)
+print("dq_log:", dq_summary)
+
+feat_summary = refresh_customer_features(
+    spark,
+    sales_table=SILVER_SALES,
+    returns_table=SILVER_RETURNS,
+    features_table=ML_CUSTOMER_FEATURES,
+    as_of=None,  # the job leaves it empty too -> day after the last sale
+)
+RUN_AS_OF = feat_summary["as_of_date"]  # what the job passes on as a task value
+print("features:", json.dumps(feat_summary, default=str))
+
+seg_summary = refresh_customer_segments(
+    spark,
+    features_table=ML_CUSTOMER_FEATURES,
+    segments_table=GOLD_CUSTOMER_SEGMENTS,
+    as_of=RUN_AS_OF,
+    model_run_id=SEGMENT_MODEL_RUN_ID,
+)
+print("segments:", json.dumps(seg_summary, default=str))
+
+score_summary = run_batch_scoring(
+    spark,
+    sales_table=SILVER_SALES,
+    returns_table=SILVER_RETURNS,
+    segments_table=GOLD_CUSTOMER_SEGMENTS,
+    scores_table=GOLD_CUSTOMER_SCORES,
+    model_name=ML_PROPENSITY_MODEL,
+    as_of=RUN_AS_OF,
+)
+print("scores:", score_summary["rows"], "rows, model version", score_summary["model_version"])
+
+health = snapshot_health(
+    {
+        "customer_features": spark.table(ML_CUSTOMER_FEATURES),
+        "customer_segments": spark.table(GOLD_CUSTOMER_SEGMENTS),
+        "customer_scores": spark.table(GOLD_CUSTOMER_SCORES),
+    },
+    RUN_AS_OF,
+)
+print("health:", health)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Did the refresh reproduce Phase 3?
+
+# COMMAND ----------
+
+features_after = snapshot_rows(ML_CUSTOMER_FEATURES, AS_OF, ["computed_at"])
+segments_after = snapshot_rows(GOLD_CUSTOMER_SEGMENTS, AS_OF, ["scored_at"])
+
+
+def normalised(rows):
+    """Sorted by customer, floats rounded to 6 decimals (Spark doesn't fix the order in which
+    it adds up doubles, so the last bits of a sum can differ between runs)."""
+    out = []
+    for r in sorted(rows, key=lambda r: r["customer_id"]):
+        out.append(tuple(round(v, 6) if isinstance(v, float) else v for v in r))
+    return out
+
+
+def same_rows(a, b):
+    return normalised(a) == normalised(b)
+
+
+print("features identical:", same_rows(features_before, features_after))
+print("segments identical:", same_rows(segments_before, segments_after))
+assert same_rows(features_before, features_after), "feature snapshot changed"
+assert same_rows(segments_before, segments_after), "segment snapshot changed"
+print("refresh reproduces Phase 3: OK")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Results to paste into the chat
+# MAGIC
+# MAGIC The five summaries (dq_log, features, segments, scores line, health) and the two
+# MAGIC "identical" lines.

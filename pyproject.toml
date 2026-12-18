@@ -39,6 +39,7 @@ ignore = ["E501"]  # long lines are handled by the formatter
 known-first-party = [
     "ingestion", "transformations", "features",
     "segmentation", "modeling", "scoring", "monitoring", "common", "optimisation",
+    "orchestration",
 ]
 
 [tool.ruff.format]
