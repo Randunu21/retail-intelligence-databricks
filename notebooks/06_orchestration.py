@@ -15,6 +15,7 @@
 # MAGIC | 1 | **Free Edition probe**: identity, service principals API, serving endpoints, the existing pipeline's settings (needed to put it in the bundle) | 6.1 |
 # MAGIC | 2 | **Batch scoring**: champion model → `retail.gold.customer_scores`, checks, idempotent re-run | 6.2 |
 # MAGIC | 3 | **Job tasks by hand**: dq_log → features → segments → scoring → health, in DAG order, proving the refresh reproduces Phases 1–5 | 6.3 |
+# MAGIC | 4 | **Optional retrain + promote**: incremental training set, skip-if-unchanged, promotion rule on the newest labelled cutoff | 6.4 |
 # MAGIC
 # MAGIC The job itself runs thin notebooks in `jobs/`; all logic is in `src/` (unit-tested). This
 # MAGIC notebook runs the same functions step by step and explains the decisions.
@@ -22,14 +23,15 @@
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Install LightGBM
+# MAGIC ## Install LightGBM and Optuna
 # MAGIC
 # MAGIC The champion (v2) is a LightGBM model. Loading its pickle needs `lightgbm` importable;
-# MAGIC serverless doesn't ship it. Same version line as training (4.7, recorded in Phase 5).
+# MAGIC serverless doesn't ship it. Optuna is for the retrain in section 4. Same version lines
+# MAGIC as training (recorded in Phase 5).
 
 # COMMAND ----------
 
-# MAGIC %pip install --quiet "lightgbm>=4.7,<4.8"
+# MAGIC %pip install --quiet "lightgbm>=4.7,<4.8" "optuna>=5.1,<5.2"
 
 # COMMAND ----------
 
@@ -437,3 +439,84 @@ print("refresh reproduces Phase 3: OK")
 # MAGIC
 # MAGIC The five summaries (dq_log, features, segments, scores line, health) and the two
 # MAGIC "identical" lines.
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## 4. Optional retrain + promote (6.4)
+# MAGIC
+# MAGIC The job has a **condition task**: only when the job parameter `retrain` is `true` does the
+# MAGIC `retrain_model` task run (`src/orchestration/retrain.py`). The weekly schedule leaves it
+# MAGIC `false`: retraining costs ~5 minutes of quota and, on unchanged data, can only reproduce
+# MAGIC the current model.
+# MAGIC
+# MAGIC | Step | What | Why |
+# MAGIC |---|---|---|
+# MAGIC | plan | `plan_cutoffs(data start, data end)` | new data moves every cutoff forward: newest fully labelled windows |
+# MAGIC | training set | `plan_changes` → build missing / re-labelled cutoffs, delete stale | incremental (a cutoff that was "test" becomes "validation" or "train" later); leakage checks re-run |
+# MAGIC | skip | `training_fingerprint` vs the tag on registered versions | same data + seeded Optuna + deterministic LightGBM = same model; don't spend quota or clutter the registry |
+# MAGIC | train | `train_challenger` | Phase 5 recipe unchanged (Optuna TPE, early stopping, refit with `best_iteration`) |
+# MAGIC | register | `modeling.promote.register` | idempotent, tags `training_data_fingerprint`, `trigger = job` |
+# MAGIC | decide | `promote_challenger` on the **test cutoff** | validation was used to tune the challenger; the newest labelled cutoff was used by neither model's selection |
+# MAGIC
+# MAGIC **Retraining triggers (interview point):** on a schedule (simple, wasteful when nothing
+# MAGIC changed), on new data (what the fingerprint implements), or on monitoring signals (drift /
+# MAGIC performance drop, Phase 7). In every case the **promotion rule**, not the retrain, decides
+# MAGIC whether the model in production changes.
+# MAGIC
+# MAGIC **What to expect here:** v2 has no fingerprint tag (registered in Phase 5), so the first
+# MAGIC run retrains. Same data + same seed → the challenger should equal the champion → gain 0
+# MAGIC → **not promoted** (the rule needs +0.005 PR-AUC and a significant bootstrap gain). The
+# MAGIC second run must **skip**. Both outcomes are the point: the automation is safe to run.
+# MAGIC
+# MAGIC `RUN_RETRAIN = True` for the first run (~5 min); set it to `False` once the results are
+# MAGIC recorded.
+
+# COMMAND ----------
+
+RUN_RETRAIN = True
+
+if RUN_RETRAIN:
+    from common.tables import (
+        ML_PROPENSITY_TRAINING_SET,
+        PROPENSITY_EXPERIMENT_NAME,
+        user_experiment_path,
+    )
+    from orchestration.retrain import RetrainConfig, retrain_and_promote
+
+    retrain_args = dict(
+        sales_table=SILVER_SALES,
+        returns_table=SILVER_RETURNS,
+        training_table=ML_PROPENSITY_TRAINING_SET,
+        model_name=ML_PROPENSITY_MODEL,
+        experiment_path=user_experiment_path(USER, PROPENSITY_EXPERIMENT_NAME),
+        config=RetrainConfig(n_trials=40),
+    )
+    first = retrain_and_promote(spark, **retrain_args)
+    print(
+        "first run:",
+        json.dumps({k: v for k, v in first.items() if k != "plan"}, indent=2, default=str),
+    )
+
+# COMMAND ----------
+
+if RUN_RETRAIN:
+    second = retrain_and_promote(spark, **retrain_args)
+    print(
+        "second run:",
+        json.dumps({k: v for k, v in second.items() if k not in ("plan",)}, indent=2, default=str),
+    )
+    assert second["skipped"], "second run should skip: the data hasn't changed"
+
+# COMMAND ----------
+
+from modeling.promote import aliases_table
+
+display(aliases_table(mlflow.MlflowClient(registry_uri="databricks-uc"), ML_PROPENSITY_MODEL))
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ### Results to paste into the chat
+# MAGIC
+# MAGIC Both run summaries and the versions table. Then set `RUN_RETRAIN = False`.
